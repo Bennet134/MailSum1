@@ -38,7 +38,7 @@ def _strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _extract_body(msg: email_lib.message.Message, max_chars: int = 600) -> str:
+def _extract_body(msg: email_lib.message.Message, max_chars: int = 1200) -> str:
     text = ""
 
     if msg.is_multipart():

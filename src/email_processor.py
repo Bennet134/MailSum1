@@ -1,4 +1,4 @@
-import json
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -45,54 +45,39 @@ SYSTEM_PROMPT = """You are a precise email prioritization assistant. Help busy p
 - Non-urgent announcements or FYIs
 
 ## Evaluation criteria
-When assessing priority consider: sender relationship (known person vs. unknown), direct personal address vs. automated, presence of explicit deadlines or questions, and potential business or personal impact.
+When assessing priority consider: sender relationship (known person vs. unknown), direct personal address vs. automated, presence of explicit deadlines or questions, and potential business or personal impact."""
 
-## Response format
-Respond with ONLY a JSON object — no markdown fences, no explanation — matching this exact schema:
-{
-  "relevant": [
-    {
-      "id": "<id from input>",
-      "priority": "P1" | "P2" | "P3",
-      "sender": "<sender name or email>",
-      "subject": "<email subject>",
-      "summary": "<2–3 sentences: what the email says and why it matters>",
-      "action_required": true | false,
-      "action_description": "<specific action needed, or null>"
-    }
-  ],
-  "filtered_out_count": <integer>
-}"""
-
-_BATCH_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "relevant": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "id":                 {"type": "string"},
-                    "priority":          {"type": "string"},
-                    "sender":            {"type": "string"},
-                    "subject":           {"type": "string"},
-                    "summary":           {"type": "string"},
-                    "action_required":   {"type": "boolean"},
-                    "action_description": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}]
+_CLASSIFY_TOOL = {
+    "name": "classify_emails",
+    "description": "Return the classification result for a batch of emails.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "relevant": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id":                  {"type": "string"},
+                        "priority":            {"type": "string", "enum": ["P1", "P2", "P3"]},
+                        "sender":              {"type": "string"},
+                        "subject":             {"type": "string"},
+                        "summary":             {"type": "string"},
+                        "action_required":     {"type": "boolean"},
+                        "action_description":  {"anyOf": [{"type": "string"}, {"type": "null"}]},
                     },
+                    "required": [
+                        "id", "priority", "sender", "subject",
+                        "summary", "action_required", "action_description",
+                    ],
+                    "additionalProperties": False,
                 },
-                "required": [
-                    "id", "priority", "sender", "subject",
-                    "summary", "action_required", "action_description",
-                ],
-                "additionalProperties": False,
             },
+            "filtered_out_count": {"type": "integer"},
         },
-        "filtered_out_count": {"type": "integer"},
+        "required": ["relevant", "filtered_out_count"],
+        "additionalProperties": False,
     },
-    "required": ["relevant", "filtered_out_count"],
-    "additionalProperties": False,
 }
 
 
@@ -120,6 +105,61 @@ def _format_batch(emails: list[EmailMessage]) -> str:
     return "\n\n---\n\n".join(parts)
 
 
+def _call_with_retry(client: anthropic.Anthropic, batch: list[EmailMessage], batch_num: int) -> dict:
+    """Call the Claude API with exponential-backoff retry on transient errors."""
+    user_content = (
+        f"Analyze and prioritize these {len(batch)} emails from the past 14 days:\n\n"
+        + _format_batch(batch)
+    )
+
+    for attempt in range(1, 4):
+        try:
+            # Stream to handle extended-thinking overhead without hitting read timeouts
+            with client.messages.stream(
+                model="claude-opus-4-7",
+                max_tokens=8000,
+                thinking={"type": "enabled", "budget_tokens": 5000},
+                system=[
+                    {
+                        "type": "text",
+                        "text": SYSTEM_PROMPT,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+                tools=[_CLASSIFY_TOOL],
+                # Force the model to always call classify_emails → guaranteed JSON
+                tool_choice={"type": "tool", "name": "classify_emails"},
+                messages=[{"role": "user", "content": user_content}],
+            ) as stream:
+                final = stream.get_final_message()
+
+            # The tool_use block contains the validated, structured result
+            tool_block = next(
+                (b for b in final.content if b.type == "tool_use" and b.name == "classify_emails"),
+                None,
+            )
+            if tool_block is None:
+                raise ValueError("No classify_emails tool_use block in response")
+
+            cache_read = final.usage.cache_read_input_tokens or 0
+            result: dict = tool_block.input  # already a Python dict, no JSON parsing needed
+            print(
+                f"    → {len(result.get('relevant', []))} relevant, "
+                f"{result.get('filtered_out_count', 0)} filtered "
+                f"(cache_read={cache_read} tokens)"
+            )
+            return result
+
+        except (anthropic.APIConnectionError, anthropic.APITimeoutError) as exc:
+            if attempt == 3:
+                raise
+            wait = 2 ** attempt
+            print(f"  Transient error on batch {batch_num} (attempt {attempt}): {exc}. Retrying in {wait}s…")
+            time.sleep(wait)
+
+    return {}  # unreachable, satisfies type checker
+
+
 def process_emails(
     client: anthropic.Anthropic,
     emails: list[EmailMessage],
@@ -137,56 +177,22 @@ def process_emails(
     for batch_num, batch in enumerate(batches, 1):
         print(f"  Processing batch {batch_num}/{len(batches)} ({len(batch)} emails)...")
 
-        user_content = (
-            f"Analyze and prioritize these {len(batch)} emails from the past 14 days:\n\n"
-            + _format_batch(batch)
-        )
-
-        # Stream to handle adaptive thinking overhead without hitting timeouts
-        with client.messages.stream(
-            model="claude-opus-4-7",
-            max_tokens=8000,
-            thinking={"type": "adaptive"},
-            system=[
-                {
-                    "type": "text",
-                    "text": SYSTEM_PROMPT,
-                    "cache_control": {"type": "ephemeral"},  # reused across all batches
-                }
-            ],
-            messages=[{"role": "user", "content": user_content}],
-            output_config={
-                "format": {
-                    "type": "json_schema",
-                    "schema": _BATCH_SCHEMA,
-                }
-            },
-        ) as stream:
-            final = stream.get_final_message()
-
-        text = next((b.text for b in final.content if b.type == "text"), "")
-
         try:
-            result = json.loads(text)
-            for item in result.get("relevant", []):
-                all_relevant.append(ProcessedEmail(
-                    id=item["id"],
-                    priority=item["priority"],
-                    sender=item["sender"],
-                    subject=item["subject"],
-                    summary=item["summary"],
-                    action_required=item.get("action_required", False),
-                    action_description=item.get("action_description"),
-                ))
-            total_filtered += result.get("filtered_out_count", 0)
+            result = _call_with_retry(client, batch, batch_num)
+        except Exception as exc:
+            print(f"  Warning: failed to process batch {batch_num}: {exc}")
+            continue
 
-            cache_read = final.usage.cache_read_input_tokens or 0
-            print(
-                f"    → {len(result.get('relevant', []))} relevant, "
-                f"{result.get('filtered_out_count', 0)} filtered "
-                f"(cache_read={cache_read} tokens)"
-            )
-        except (json.JSONDecodeError, KeyError) as exc:
-            print(f"  Warning: failed to parse response for batch {batch_num}: {exc}")
+        for item in result.get("relevant", []):
+            all_relevant.append(ProcessedEmail(
+                id=item["id"],
+                priority=item["priority"],
+                sender=item["sender"],
+                subject=item["subject"],
+                summary=item["summary"],
+                action_required=item.get("action_required", False),
+                action_description=item.get("action_description"),
+            ))
+        total_filtered += result.get("filtered_out_count", 0)
 
     return all_relevant, total_filtered
