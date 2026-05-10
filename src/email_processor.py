@@ -156,10 +156,11 @@ def process_emails(
             ],
             messages=[{"role": "user", "content": user_content}],
             output_config={
+                "effort": "high",
                 "format": {
                     "type": "json_schema",
                     "schema": _BATCH_SCHEMA,
-                }
+                },
             },
         ) as stream:
             final = stream.get_final_message()
