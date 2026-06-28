@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from email.header import decode_header
-from email.utils import parsedate_to_datetime
+from email.utils import parsedate_to_datetime, getaddresses
 
 
 @dataclass
@@ -15,6 +15,8 @@ class EmailMessage:
     subject: str
     date: datetime
     body_preview: str
+    is_reply: bool = False         # True when In-Reply-To / References header is present
+    recipient_type: str = "unknown"  # "to" | "cc" | "unknown"
 
 
 def _decode_header(value: str) -> str:
@@ -38,11 +40,10 @@ def _strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _extract_body(msg: email_lib.message.Message, max_chars: int = 600) -> str:
+def _extract_body(msg: email_lib.message.Message, max_chars: int = 800) -> str:
     text = ""
 
     if msg.is_multipart():
-        # Prefer plain text over HTML
         for part in msg.walk():
             ct = part.get_content_type()
             cd = str(part.get("Content-Disposition", ""))
@@ -69,12 +70,15 @@ def _extract_body(msg: email_lib.message.Message, max_chars: int = 600) -> str:
             raw = payload.decode(charset, errors="replace")
             text = _strip_html(raw) if msg.get_content_type() == "text/html" else raw
 
-    # Normalize whitespace and remove quoted reply lines
     text = re.sub(r"\r\n|\r", "\n", text)
     lines = [line for line in text.split("\n") if not line.startswith(">")]
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
     return text[:max_chars]
+
+
+def _extract_addrs(header_value: str) -> list[str]:
+    return [addr.lower() for _, addr in getaddresses([header_value]) if addr]
 
 
 def fetch_emails(
@@ -88,6 +92,7 @@ def fetch_emails(
     cutoff = datetime.now() - timedelta(days=days)
     since_date = cutoff.strftime("%d-%b-%Y")
     messages: list[EmailMessage] = []
+    user_lower = username.lower()
 
     with imaplib.IMAP4_SSL(host, port) as imap:
         imap.login(username, password)
@@ -111,12 +116,27 @@ def fetch_emails(
                 except Exception:
                     msg_date = datetime.now()
 
+                # Thread detection: reply headers indicate an ongoing conversation
+                is_reply = bool(msg.get("In-Reply-To") or msg.get("References"))
+
+                # Recipient type: direct address carries higher personal relevance than CC
+                to_addrs = _extract_addrs(msg.get("To", ""))
+                cc_addrs = _extract_addrs(msg.get("Cc", ""))
+                if any(user_lower in addr for addr in to_addrs):
+                    recipient_type = "to"
+                elif any(user_lower in addr for addr in cc_addrs):
+                    recipient_type = "cc"
+                else:
+                    recipient_type = "unknown"
+
                 messages.append(EmailMessage(
                     id=msg_id.decode(),
                     sender=_decode_header(msg.get("From", "")),
                     subject=_decode_header(msg.get("Subject", "(no subject)")),
                     date=msg_date,
                     body_preview=_extract_body(msg),
+                    is_reply=is_reply,
+                    recipient_type=recipient_type,
                 ))
             except Exception as exc:
                 print(f"  Warning: skipped email {msg_id}: {exc}")

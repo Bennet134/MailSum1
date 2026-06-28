@@ -49,6 +49,16 @@ def generate_report(
         ]
         return "\n".join(lines)
 
+    # Quick-action checklist: P1 items + action-required P2 items in a scannable list
+    action_items = by_priority["P1"] + [e for e in by_priority["P2"] if e.action_required]
+    if action_items:
+        lines += ["---", "", "## ⚡ Actions Required", ""]
+        for em in action_items:
+            badge = "🔴" if em.priority == "P1" else "🟡"
+            action = em.action_description or "Follow up"
+            lines.append(f"- {badge} **{em.subject}** _(from {em.sender})_ — {action}")
+        lines += ["", ""]
+
     for priority, heading in _PRIORITY_SECTIONS:
         emails = by_priority[priority]
         if not emails:
@@ -61,9 +71,10 @@ def generate_report(
 
 
 def _format_entry(em: ProcessedEmail) -> list[str]:
+    date_str = f" · {em.date.strftime('%d %b, %H:%M')}" if em.date else ""
     lines = [
         f"### {em.subject}",
-        f"**From:** {em.sender}",
+        f"**From:** {em.sender}{date_str}",
         "",
         em.summary,
     ]

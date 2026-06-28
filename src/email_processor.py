@@ -1,5 +1,7 @@
 import json
+from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 
 import anthropic
@@ -7,7 +9,6 @@ import anthropic
 from .email_fetcher import EmailMessage
 
 
-# Cached system prompt — stable across all batches, so the prefix is reused
 SYSTEM_PROMPT = """You are a precise email prioritization assistant. Help busy professionals focus on what matters by filtering and prioritizing their inbox.
 
 ## Filter OUT (mark as irrelevant) emails that are:
@@ -45,7 +46,14 @@ SYSTEM_PROMPT = """You are a precise email prioritization assistant. Help busy p
 - Non-urgent announcements or FYIs
 
 ## Evaluation criteria
-When assessing priority consider: sender relationship (known person vs. unknown), direct personal address vs. automated, presence of explicit deadlines or questions, and potential business or personal impact.
+When assessing relevance and priority, weigh ALL of the following signals:
+
+- **Sender relationship**: Known person vs. unknown; senders flagged as "frequent contact" have an active relationship with the user and deserve extra attention.
+- **Personal interaction**: Human-written communication with specific questions, shared context, or direct personal address is more relevant than templated messages.
+- **Recipient type**: Directly addressed to the user (To:) signals personal intent; copied (CC:) often means lower urgency unless the content demands action.
+- **Thread context**: A reply within an active conversation indicates ongoing personal engagement — weigh this more heavily than an unsolicited new message.
+- **Urgency signals**: Explicit deadlines, questions awaiting a reply, escalation language ("urgent", "ASAP", "by EOD"), or time-sensitive decisions.
+- **Business/personal impact**: Financial, legal, career, health, or relationship consequences justify higher priority.
 
 ## Response format
 Respond with ONLY a JSON object — no markdown fences, no explanation — matching this exact schema:
@@ -99,22 +107,36 @@ _BATCH_SCHEMA = {
 @dataclass
 class ProcessedEmail:
     id: str
-    priority: str          # "P1", "P2", or "P3"
+    priority: str           # "P1", "P2", or "P3"
     sender: str
     subject: str
     summary: str
     action_required: bool
     action_description: Optional[str]
+    date: Optional[datetime] = None
 
 
-def _format_batch(emails: list[EmailMessage]) -> str:
+def _format_batch(emails: list[EmailMessage], frequent_senders: Optional[set] = None) -> str:
     parts = []
     for em in emails:
+        freq_note = (
+            " [frequent contact — multiple emails this period]"
+            if frequent_senders and em.sender in frequent_senders
+            else ""
+        )
+        thread_note = "reply in active conversation" if em.is_reply else "new message"
+        addr_note = (
+            "directly to you (To:)" if em.recipient_type == "to"
+            else "copied you (CC:)" if em.recipient_type == "cc"
+            else "unknown"
+        )
         parts.append(
             f"[ID: {em.id}]\n"
-            f"From: {em.sender}\n"
+            f"From: {em.sender}{freq_note}\n"
             f"Subject: {em.subject}\n"
             f"Date: {em.date.strftime('%Y-%m-%d %H:%M')}\n"
+            f"Thread: {thread_note}\n"
+            f"Addressed: {addr_note}\n"
             f"Preview: {em.body_preview or '(empty body)'}"
         )
     return "\n\n---\n\n".join(parts)
@@ -132,6 +154,13 @@ def process_emails(
     all_relevant: list[ProcessedEmail] = []
     total_filtered = 0
 
+    # Senders with 2+ emails signal an active relationship — passed as context to Claude
+    sender_counts = Counter(em.sender for em in emails)
+    frequent_senders = {s for s, c in sender_counts.items() if c >= 2}
+
+    # Index for date lookup when building ProcessedEmail objects
+    email_by_id = {em.id: em for em in emails}
+
     batches = [emails[i : i + batch_size] for i in range(0, len(emails), batch_size)]
 
     for batch_num, batch in enumerate(batches, 1):
@@ -139,19 +168,18 @@ def process_emails(
 
         user_content = (
             f"Analyze and prioritize these {len(batch)} emails from the past 14 days:\n\n"
-            + _format_batch(batch)
+            + _format_batch(batch, frequent_senders)
         )
 
-        # Stream to handle adaptive thinking overhead without hitting timeouts
         with client.messages.stream(
-            model="claude-opus-4-7",
+            model="claude-opus-4-8",
             max_tokens=8000,
             thinking={"type": "adaptive"},
             system=[
                 {
                     "type": "text",
                     "text": SYSTEM_PROMPT,
-                    "cache_control": {"type": "ephemeral"},  # reused across all batches
+                    "cache_control": {"type": "ephemeral"},
                 }
             ],
             messages=[{"role": "user", "content": user_content}],
@@ -169,6 +197,7 @@ def process_emails(
         try:
             result = json.loads(text)
             for item in result.get("relevant", []):
+                original = email_by_id.get(item["id"])
                 all_relevant.append(ProcessedEmail(
                     id=item["id"],
                     priority=item["priority"],
@@ -177,6 +206,7 @@ def process_emails(
                     summary=item["summary"],
                     action_required=item.get("action_required", False),
                     action_description=item.get("action_description"),
+                    date=original.date if original else None,
                 ))
             total_filtered += result.get("filtered_out_count", 0)
 
