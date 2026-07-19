@@ -2,6 +2,7 @@ import html
 import imaplib
 import email as email_lib
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from email.header import decode_header
@@ -84,9 +85,30 @@ def fetch_emails(
     port: int = 993,
     mailbox: str = "INBOX",
     days: int = 14,
+    max_retries: int = 3,
 ) -> list[EmailMessage]:
-    cutoff = datetime.now() - timedelta(days=days)
-    since_date = cutoff.strftime("%d-%b-%Y")
+    since_date = (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y")
+
+    for attempt in range(max_retries):
+        try:
+            return _fetch_imap(host, port, username, password, mailbox, since_date)
+        except (imaplib.IMAP4.error, OSError, TimeoutError) as exc:
+            if attempt == max_retries - 1:
+                raise
+            wait = 2 ** attempt
+            print(f"  IMAP connection error (attempt {attempt + 1}/{max_retries}): {exc}. Retrying in {wait}s…")
+            time.sleep(wait)
+    return []  # unreachable
+
+
+def _fetch_imap(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    mailbox: str,
+    since_date: str,
+) -> list[EmailMessage]:
     messages: list[EmailMessage] = []
 
     with imaplib.IMAP4_SSL(host, port) as imap:
@@ -108,6 +130,10 @@ def fetch_emails(
                 date_raw = msg.get("Date", "")
                 try:
                     msg_date = parsedate_to_datetime(date_raw)
+                    # Normalize to naive UTC for consistency
+                    if msg_date.tzinfo is not None:
+                        msg_date = msg_date.utctimetuple()
+                        msg_date = datetime(*msg_date[:6])
                 except Exception:
                     msg_date = datetime.now()
 

@@ -67,6 +67,8 @@ def _format_entry(em: ProcessedEmail) -> list[str]:
         "",
         em.summary,
     ]
+    if em.prioritization_reason:
+        lines += ["", f"*Why this priority: {em.prioritization_reason}*"]
     if em.action_required and em.action_description:
         lines += ["", f"> **Action needed:** {em.action_description}"]
     lines += ["", ""]

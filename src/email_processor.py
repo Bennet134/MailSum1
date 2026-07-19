@@ -1,4 +1,5 @@
 import json
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -44,8 +45,26 @@ SYSTEM_PROMPT = """You are a precise email prioritization assistant. Help busy p
 - Useful updates that don't require a reply
 - Non-urgent announcements or FYIs
 
-## Evaluation criteria
-When assessing priority consider: sender relationship (known person vs. unknown), direct personal address vs. automated, presence of explicit deadlines or questions, and potential business or personal impact.
+## Evaluation criteria — score each kept email on four axes
+
+**1. Sender relationship** — Do you likely know this person personally or professionally?
+- Colleague, client, friend, or family member → weight priority up
+- First-time unknown contact → neutral
+- Bot, mailing list, or automated sender → filter out
+
+**2. Content relevance** — Does this email require *your* unique input?
+- Specific question or task directed at you, references to shared context → weight up
+- Generic announcements or info that could go to anyone → neutral or down
+
+**3. Urgency signals** — Explicit deadlines or time-sensitive language present?
+- "urgent", "today", "ASAP", specific date/deadline → P1 candidate
+- "when you get a chance", "FYI", no deadline → P2 or P3
+
+**4. Personal interaction quality** — Evidence of a real human-to-human exchange?
+- Addresses you by name, references prior conversations, replies to a thread → weight up
+- No personal salutation, form-letter structure, unsubscribe link present → weight down or filter
+
+Use the combined picture across all four axes to set the final priority.
 
 ## Response format
 Respond with ONLY a JSON object — no markdown fences, no explanation — matching this exact schema:
@@ -58,7 +77,8 @@ Respond with ONLY a JSON object — no markdown fences, no explanation — match
       "subject": "<email subject>",
       "summary": "<2–3 sentences: what the email says and why it matters>",
       "action_required": true | false,
-      "action_description": "<specific action needed, or null>"
+      "action_description": "<specific action needed, or null>",
+      "prioritization_reason": "<one sentence: which axis or signal drove this priority>"
     }
   ],
   "filtered_out_count": <integer>
@@ -81,10 +101,12 @@ _BATCH_SCHEMA = {
                     "action_description": {
                         "anyOf": [{"type": "string"}, {"type": "null"}]
                     },
+                    "prioritization_reason": {"type": "string"},
                 },
                 "required": [
                     "id", "priority", "sender", "subject",
                     "summary", "action_required", "action_description",
+                    "prioritization_reason",
                 ],
                 "additionalProperties": False,
             },
@@ -105,6 +127,27 @@ class ProcessedEmail:
     summary: str
     action_required: bool
     action_description: Optional[str]
+    prioritization_reason: Optional[str] = None
+
+
+def _call_api_with_retry(
+    client: anthropic.Anthropic,
+    max_retries: int = 3,
+    **kwargs,
+):
+    """Call the streaming API, retrying on transient server errors."""
+    for attempt in range(max_retries):
+        try:
+            with client.messages.stream(**kwargs) as stream:
+                return stream.get_final_message()
+        except anthropic.APIStatusError as exc:
+            if exc.status_code in (429, 500, 502, 503, 529) and attempt < max_retries - 1:
+                wait = 2 ** attempt * 5
+                print(f"    API {exc.status_code} on attempt {attempt + 1}; retrying in {wait}s…")
+                time.sleep(wait)
+            else:
+                raise
+    return None  # unreachable but satisfies type checkers
 
 
 def _format_batch(emails: list[EmailMessage]) -> str:
@@ -143,7 +186,8 @@ def process_emails(
         )
 
         # Stream to handle adaptive thinking overhead without hitting timeouts
-        with client.messages.stream(
+        final = _call_api_with_retry(
+            client,
             model="claude-opus-4-7",
             max_tokens=8000,
             thinking={"type": "adaptive"},
@@ -161,8 +205,10 @@ def process_emails(
                     "schema": _BATCH_SCHEMA,
                 }
             },
-        ) as stream:
-            final = stream.get_final_message()
+        )
+        if final is None:
+            print(f"  Warning: no response for batch {batch_num}, skipping.")
+            continue
 
         text = next((b.text for b in final.content if b.type == "text"), "")
 
@@ -177,6 +223,7 @@ def process_emails(
                     summary=item["summary"],
                     action_required=item.get("action_required", False),
                     action_description=item.get("action_description"),
+                    prioritization_reason=item.get("prioritization_reason"),
                 ))
             total_filtered += result.get("filtered_out_count", 0)
 
