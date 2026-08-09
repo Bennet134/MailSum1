@@ -144,7 +144,7 @@ def process_emails(
 
         # Stream to handle adaptive thinking overhead without hitting timeouts
         with client.messages.stream(
-            model="claude-opus-4-7",
+            model="claude-opus-5",
             max_tokens=8000,
             thinking={"type": "adaptive"},
             system=[
