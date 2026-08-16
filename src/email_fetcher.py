@@ -2,7 +2,7 @@ import html
 import imaplib
 import email as email_lib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
@@ -15,6 +15,7 @@ class EmailMessage:
     subject: str
     date: datetime
     body_preview: str
+    is_bulk: bool = field(default=False)  # True when List-Unsubscribe header present
 
 
 def _decode_header(value: str) -> str:
@@ -38,7 +39,7 @@ def _strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _extract_body(msg: email_lib.message.Message, max_chars: int = 600) -> str:
+def _extract_body(msg: email_lib.message.Message, max_chars: int = 1000) -> str:
     text = ""
 
     if msg.is_multipart():
@@ -75,6 +76,17 @@ def _extract_body(msg: email_lib.message.Message, max_chars: int = 600) -> str:
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
     return text[:max_chars]
+
+
+def _is_bulk_email(msg: email_lib.message.Message) -> bool:
+    """Detect bulk/list emails via standard headers before sending to Claude."""
+    bulk_signals = [
+        msg.get("List-Unsubscribe"),
+        msg.get("List-ID"),
+        msg.get("Precedence") in ("bulk", "list", "junk"),
+        msg.get("X-Mailer", "").lower() in ("mailchimp", "sendgrid", "constantcontact"),
+    ]
+    return any(bool(s) for s in bulk_signals)
 
 
 def fetch_emails(
@@ -117,6 +129,7 @@ def fetch_emails(
                     subject=_decode_header(msg.get("Subject", "(no subject)")),
                     date=msg_date,
                     body_preview=_extract_body(msg),
+                    is_bulk=_is_bulk_email(msg),
                 ))
             except Exception as exc:
                 print(f"  Warning: skipped email {msg_id}: {exc}")

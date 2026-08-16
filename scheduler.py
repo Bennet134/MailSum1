@@ -14,8 +14,9 @@ def _job() -> None:
     print(f"\n{'='*60}")
     print(f"Digest started at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 60)
+    days = int(os.environ.get("LOOKBACK_DAYS", "14"))
     try:
-        run_digest(output_dir=os.environ.get("OUTPUT_DIR", "./digests"))
+        run_digest(output_dir=os.environ.get("OUTPUT_DIR", "./digests"), days=days)
     except Exception as exc:
         print(f"Error: {exc}")
 
