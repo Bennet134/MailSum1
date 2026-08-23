@@ -1,5 +1,6 @@
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 
 import anthropic
@@ -105,6 +106,7 @@ class ProcessedEmail:
     summary: str
     action_required: bool
     action_description: Optional[str]
+    date: Optional[datetime] = None   # filled in from the original email after processing
 
 
 def _format_batch(emails: list[EmailMessage]) -> str:
@@ -144,7 +146,7 @@ def process_emails(
 
         # Stream to handle adaptive thinking overhead without hitting timeouts
         with client.messages.stream(
-            model="claude-opus-4-7",
+            model="claude-opus-5",
             max_tokens=8000,
             thinking={"type": "adaptive"},
             system=[
@@ -188,5 +190,10 @@ def process_emails(
             )
         except (json.JSONDecodeError, KeyError) as exc:
             print(f"  Warning: failed to parse response for batch {batch_num}: {exc}")
+
+    # Back-fill the original send date from the fetched emails
+    date_by_id = {em.id: em.date for em in emails}
+    for pe in all_relevant:
+        pe.date = date_by_id.get(pe.id)
 
     return all_relevant, total_filtered

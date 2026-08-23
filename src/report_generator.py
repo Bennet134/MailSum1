@@ -49,6 +49,29 @@ def generate_report(
         ]
         return "\n".join(lines)
 
+    # Quick-scan action items table (all priorities combined)
+    actionable = sorted(
+        [e for e in processed if e.action_required and e.action_description],
+        key=lambda e: {"P1": 0, "P2": 1, "P3": 2}.get(e.priority, 9),
+    )
+    if actionable:
+        lines += [
+            "---",
+            "",
+            "## ⚡ Action Items",
+            "",
+            "| Priority | From | Subject | Action needed |",
+            "|---|---|---|---|",
+        ]
+        _BADGE = {"P1": "🔴 P1", "P2": "🟡 P2", "P3": "🟢 P3"}
+        for em in actionable:
+            subj = em.subject[:45] + "…" if len(em.subject) > 45 else em.subject
+            act = (em.action_description or "")[:70]
+            if em.action_description and len(em.action_description) > 70:
+                act += "…"
+            lines.append(f"| {_BADGE.get(em.priority, em.priority)} | {em.sender} | {subj} | {act} |")
+        lines += [""]
+
     for priority, heading in _PRIORITY_SECTIONS:
         emails = by_priority[priority]
         if not emails:
@@ -61,9 +84,11 @@ def generate_report(
 
 
 def _format_entry(em: ProcessedEmail) -> list[str]:
+    date_str = em.date.strftime("%d %b %Y") if em.date else "—"
     lines = [
         f"### {em.subject}",
-        f"**From:** {em.sender}",
+        f"**From:** {em.sender}  ",
+        f"**Date:** {date_str}",
         "",
         em.summary,
     ]
