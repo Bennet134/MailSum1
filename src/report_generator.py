@@ -45,7 +45,7 @@ def generate_report(
         lines += [
             "---",
             "",
-            "_No important emails found. All messages in the past 14 days were filtered as irrelevant._",
+            f"_No important emails found in the past {period_days} days. All messages were filtered as irrelevant._",
         ]
         return "\n".join(lines)
 
@@ -61,9 +61,10 @@ def generate_report(
 
 
 def _format_entry(em: ProcessedEmail) -> list[str]:
+    date_str = em.date.strftime("%d %b, %H:%M") if em.date else "—"
     lines = [
         f"### {em.subject}",
-        f"**From:** {em.sender}",
+        f"**From:** {em.sender} &nbsp;·&nbsp; **Received:** {date_str}",
         "",
         em.summary,
     ]

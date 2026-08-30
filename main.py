@@ -19,14 +19,16 @@ def run_digest(output_dir: str = "./digests") -> str:
     _require_env("ANTHROPIC_API_KEY", "IMAP_HOST", "IMAP_USER", "IMAP_PASS")
 
     client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+    period_days = int(os.environ.get("DAYS_TO_FETCH", "14"))
 
-    print(f"[{_ts()}] Fetching emails (last 14 days)…")
+    print(f"[{_ts()}] Fetching emails (last {period_days} days)…")
     emails = fetch_emails(
         host=os.environ["IMAP_HOST"],
         username=os.environ["IMAP_USER"],
         password=os.environ["IMAP_PASS"],
         port=int(os.environ.get("IMAP_PORT", "993")),
         mailbox=os.environ.get("IMAP_MAILBOX", "INBOX"),
+        days=period_days,
     )
     print(f"[{_ts()}] Found {len(emails)} emails")
 
@@ -35,7 +37,7 @@ def run_digest(output_dir: str = "./digests") -> str:
         return ""
 
     print(f"[{_ts()}] Processing with Claude…")
-    processed, filtered_count = process_emails(client, emails)
+    processed, filtered_count = process_emails(client, emails, period_days=period_days)
     print(
         f"[{_ts()}] Done — {len(processed)} relevant, "
         f"{filtered_count} filtered, "
@@ -46,6 +48,7 @@ def run_digest(output_dir: str = "./digests") -> str:
         processed,
         filtered_count,
         total_emails=len(emails),
+        period_days=period_days,
     )
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
