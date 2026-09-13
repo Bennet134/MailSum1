@@ -1,5 +1,6 @@
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 
 import anthropic
@@ -102,6 +103,7 @@ class ProcessedEmail:
     priority: str          # "P1", "P2", or "P3"
     sender: str
     subject: str
+    date: datetime
     summary: str
     action_required: bool
     action_description: Optional[str]
@@ -133,6 +135,7 @@ def process_emails(
     total_filtered = 0
 
     batches = [emails[i : i + batch_size] for i in range(0, len(emails), batch_size)]
+    date_by_id = {em.id: em.date for em in emails}
 
     for batch_num, batch in enumerate(batches, 1):
         print(f"  Processing batch {batch_num}/{len(batches)} ({len(batch)} emails)...")
@@ -144,7 +147,7 @@ def process_emails(
 
         # Stream to handle adaptive thinking overhead without hitting timeouts
         with client.messages.stream(
-            model="claude-opus-4-7",
+            model="claude-opus-5",
             max_tokens=8000,
             thinking={"type": "adaptive"},
             system=[
@@ -174,6 +177,7 @@ def process_emails(
                     priority=item["priority"],
                     sender=item["sender"],
                     subject=item["subject"],
+                    date=date_by_id.get(item["id"], datetime.now()),
                     summary=item["summary"],
                     action_required=item.get("action_required", False),
                     action_description=item.get("action_description"),
